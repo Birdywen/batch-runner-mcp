@@ -105,7 +105,7 @@ const json = async (id, waitMs = 10000) => JSON.parse((await omegaBatchStatus({ 
   const shown = await omegaBatch({ steps: [{ label: 'big', command_line: 'seq 1 3000', show: true }] }, runProcess);
   const sl = shown.text.split('\n');
   assert.match(sl[1], ref, shown.text.slice(0, 300));
-  assert.match(sl[2], /^--- 1 big \(cut; full: artifact:\/\/\S+\) ---$/);
+  assert.match(sl[2], /^--- 1 big \[OUTPUT CUT: ~\d+ of \d+ chars not shown; read artifact:\/\/\S+ before acting on it.*\] ---$/);
   const verbose = await omegaBatch({ steps: [{ label: 'big', command_line: 'seq 1 3000' }], verbose: true }, runProcess);
   assert.match(verbose.text.split('\n')[1], ref, verbose.text.slice(0, 300));
   const small = await omegaBatch({ steps: [{ label: 's', command_line: 'echo hi', show: true }] }, runProcess);
@@ -132,7 +132,9 @@ const json = async (id, waitMs = 10000) => JSON.parse((await omegaBatchStatus({ 
   assert.equal(names.length, 9, names.join(','));
   assert.ok(!names.includes('omega_flow'));
   const size = JSON.stringify(ALL_TOOLS).length;
-  assert.ok(size < 7000, `schema budget: ${size} chars`);
+  // 7000 -> 9500 (2026-12-03): the descriptions now carry the core usage rules,
+  // which measured sessions showed cut misuse (lone reads, write refusals).
+  assert.ok(size < 9500, `schema budget: ${size} chars`);
   const id = await start({ steps: [{ command_line: 'seq 1 3000' }] });
   const j = await json(id);
   const tail = await callTool('artifact', { ref: j.results[0].artifact, lineCount: 2 });

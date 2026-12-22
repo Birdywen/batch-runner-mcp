@@ -18,14 +18,48 @@
 // denied still cannot spill content through a batch step.
 
 import nodePath from 'node:path';
-import { realpathSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 
 // A > inside quotes is data, not a redirection, so blank quoted spans first.
-function unquote(s) {
-  return String(s == null ? '' : s)
-    .replace(/'[^']*'/g, "''")
-    .replace(/"[^"]*"/g, '""');
+// One left-to-right pass (2026-12-03): the old two regexes blanked '...' first,
+// even inside a "..." string, so code like "a>b,'x','y'" lost its quote balance
+// and its `>` surfaced as a redirect (18 false refusals in real sessions). A
+// quoted span sitting right behind a `>` is a redirect TARGET, so it is unwrapped
+// instead of blanked (`> "/etc/x"` must still be judged).
+function unquote(src) {
+  const s = String(src == null ? '' : src);
+  let o = '';
+  let i = 0;
+  const afterRedirect = () => /> *$/.test(o) && !/<> *$/.test(o);
+  while (i < s.length) {
+    const c = s[i];
+    if (c === '\\') { o += s.slice(i, i + 2); i += 2; continue; }
+    if (c === "'") {
+      const j = s.indexOf("'", i + 1);
+      const end = j < 0 ? s.length : j;
+      o += afterRedirect() ? s.slice(i + 1, end) : "''";
+      i = end + 1;
+      continue;
+    }
+    if (c === '"') {
+      let j = i + 1;
+      while (j < s.length && s[j] !== '"') j += s[j] === '\\' ? 2 : 1;
+      const end = Math.min(j, s.length);
+      o += afterRedirect() ? s.slice(i + 1, end) : '""';
+      i = end + 1;
+      continue;
+    }
+    o += c;
+    i++;
+  }
+  return o;
 }
+
+// Background Claude Code jobs get a private scratch dir, ~/.claude/jobs/<id>/tmp,
+// and are told to use it instead of the shared /tmp. Refusing it (6 real
+// refusals) pushed work back into /tmp, the opposite of what it is for.
+const JOB_TMP = new RegExp('^' + homedir().replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '/\\.claude/jobs/[^/]+/tmp(?:/|$)');
 
 // Resolve through symlinks. A prefix check on the literal string cannot see that
 // `/tmp/link` is a symlink to `/etc/passwd`, so `echo x > /tmp/link` sailed
@@ -51,7 +85,8 @@ function realTarget(t) {
 // wrote outside /tmp. Normalize first, then decide: resolve against / so an
 // absolute target collapses to its real location, and keep $TMPDIR-style
 // targets unresolved (they are only legal as themselves).
-function targetAllowed(t) {
+function targetAllowedIn(t, ctx) {
+  if (ctx && ctx.vars && /^\$/.test(t)) t = substVars(t, ctx.vars);
   // A $TMPDIR target is legal only if every segment is a plain name. `[^/]+`
   // alone is not enough: it happily matches `..`, so `$TMPDIR/../etc/x` passed
   // the old `$TMPDIR\S*` tail and again here. Reject dot-segments outright.
@@ -62,8 +97,68 @@ function targetAllowed(t) {
     return rest.split('/').slice(1).every((seg) => seg && seg !== '.' && seg !== '..');
   }
   if (!t.startsWith('/')) return false;
+  // /dev/stderr is a symlink into /proc/self/fd, so judge the literal name before
+  // realpath turns it into /dev/pts/N or pipe:[..] (`tee /dev/stderr` was refused).
+  if (/^\/dev\/(null|stdout|stderr|fd\/[0-2])$/.test(t)) return true;
   const real = nodePath.resolve('/', realTarget(t));
-  return /^\/(dev\/(null|stdout|stderr)|tmp\/|private\/tmp\/)/.test(real);
+  if (/^\/(dev\/(null|stdout|stderr)|tmp\/|private\/tmp\/)/.test(real)) return true;
+  if (JOB_TMP.test(real)) return true;
+  // allowWrite (2026-11-25): extra roots the caller named for this batch, already checked
+  // against the server-side OMEGA_WRITE_ROOTS ceiling and realpath-resolved.
+  return !!(ctx && ctx.roots && ctx.roots.some((r) => real === r || real.startsWith(r + '/')));
+}
+
+// `T=/tmp/x; echo hi > $T/f` was refused because `$T` is not $TMPDIR. Resolve plain
+// assignments made earlier in the same command line (value: a literal path, no
+// expansion), so the target is judged as what the shell will really open. Anything
+// not resolvable stays a `$...` target and is refused as before (fail closed).
+function collectVars(raw) {
+  const vars = { HOME: homedir() };
+  const re = /(?:^|[;&|\n(]|&&|\|\|)\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(?:'([^'$`]*)'|"([^"$`]*)"|([^\s;&|$`'"()]+))(?=[\s;&|)]|$)/g;
+  let m;
+  while ((m = re.exec(raw)) !== null) {
+    const v = m[2] !== undefined ? m[2] : m[3] !== undefined ? m[3] : m[4];
+    vars[m[1]] = v.startsWith('~/') ? homedir() + v.slice(1) : v;
+  }
+  return vars;
+}
+
+function substVars(t, vars) {
+  return t.replace(/^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/, (all, name) => (name !== 'TMPDIR' && vars[name] !== undefined ? vars[name] : all));
+}
+
+// A heredoc body is data fed to the command's stdin, not shell: `python3 - <<'E'`
+// with `x>0` inside was refused as a redirect into `}`. Drop the bodies before the
+// scan. An unquoted tag still expands $(...) in its body, so those spans are kept.
+function stripHeredocs(raw) {
+  return String(raw).replace(/<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1([^\n]*)\n([\s\S]*?)(?:\n[ \t]*\2[ \t]*(?=\n|$)|$)/g,
+    (all, q, tag, rest, body) => {
+      const subs = q ? [] : (body.match(/\$\([^)]*\)/g) || []);
+      return '<<' + q + tag + q + rest + (subs.length ? '\n' + subs.join('\n') : '') + '\n';
+    });
+}
+
+// allowWrite roots: each must be absolute and sit inside a root of the server's
+// OMEGA_WRITE_ROOTS (colon-separated, set in the MCP config, not by the caller), so a
+// subagent cannot grant itself the whole disk. Returns {roots} or {error}.
+export function resolveAllowWrite(list, env = process.env) {
+  if (list == null || (Array.isArray(list) && !list.length)) return { roots: [] };
+  if (!Array.isArray(list)) return { error: 'allowWrite must be an array of absolute directories' };
+  const ceiling = String(env.OMEGA_WRITE_ROOTS || '').split(':').filter(Boolean)
+    .map((p) => nodePath.resolve('/', realTarget(p.startsWith('~/') ? homedir() + p.slice(1) : p)));
+  if (!ceiling.length) return { error: 'allowWrite is disabled: the server has no OMEGA_WRITE_ROOTS configured' };
+  const roots = [];
+  for (const d of list) {
+    const s = String(d || '');
+    const p = s.startsWith('~/') ? homedir() + s.slice(1) : s;
+    if (!p.startsWith('/')) return { error: `allowWrite entry is not absolute: ${s}` };
+    const real = nodePath.resolve('/', realTarget(p));
+    if (real === '/' || !ceiling.some((c) => real === c || real.startsWith(c + '/'))) {
+      return { error: `allowWrite entry ${s} is outside OMEGA_WRITE_ROOTS (${ceiling.join(':')})` };
+    }
+    roots.push(real);
+  }
+  return { roots };
 }
 
 // Find every `>` that really is a redirection and return its target.
@@ -75,10 +170,13 @@ function targetAllowed(t) {
 // `>` is a redirection when it is not preceded by `<`, and its target is the
 // next non-space run. An fd number may sit between the operator and the target
 // (`2>file`, `2>>file`); `>&1` and `&>file` are handled by the same scan.
-function redirectTargets(s) {
+function redirectTargets(s, code = false) {
   const out = [];
   for (let i = 0; i < s.length; i++) {
     if (s[i] !== '>' || s[i - 1] === '<') continue;
+    // In interpreter code `->` and `=>` are operators (arrows, text like
+    // "3 -> ~1.5 beats" in a commit message), never redirections.
+    if (code && (s[i - 1] === '-' || s[i - 1] === '=')) continue;
     let j = i + 1;
     if (s[j] === '>') j++;
     // `>&1` and `>&-` duplicate or close a descriptor and name no file. But
@@ -118,17 +216,29 @@ const INTERPRETER = /\b(eval|exec|source|bash|sh|zsh|ksh|dash|awk|gawk|mawk|nawk
 // redirect from a code operator: `1>0`, `x > y` and the `>` of `=>` all have a
 // bare operand and stay legal, while `> /etc/x`, `> "$TMPDIR/f"` and `> ~/f`
 // name a real file and must be judged. No left-operand inspection needed.
-const PATH_LIKE = /^(\/|~|\$)/;
+//
+// Tightened 2026-12-03 after 19 real false refusals: `~1.5`, a regex literal
+// `/Ig` or `/)?.[0]...` were judged as files. `~` now needs `~/`; an absolute
+// target must be made of path characters and its first segment must be an
+// existing directory (a new file directly under / is not writable anyway).
+const PATH_CHARS = /^\/[\w.@%+=:,~-]+(?:\/[\w.@%+=:,~-]*)*$/;
+function pathLike(t) {
+  if (/^\$/.test(t) || t === '~' || t.startsWith('~/')) return true;
+  if (!t.startsWith('/')) return false;
+  const p = t.replace(/[;)}\]'"`]+$/, '');
+  if (!PATH_CHARS.test(p)) return false;
+  try { return statSync('/' + p.split('/')[1]).isDirectory(); } catch { return false; }
+}
 
-function quotedFileRedirects(body) {
+function quotedFileRedirects(body, targetAllowed) {
   const hits = [];
   // Unwrap nested quotes first: awk's `'{print > "/etc/x"}'` carries its target
   // in a second layer of quotes that the outer scan would otherwise see as one
   // opaque token starting with a quote character.
   const inner = expandRedirectQuotes(String(body));
-  for (const t of redirectTargets(inner)) {
+  for (const t of redirectTargets(inner, true)) {
     if (t.startsWith('&')) continue;
-    if (!PATH_LIKE.test(t)) continue;
+    if (!pathLike(t)) continue;
     hits.push(t);
   }
   return hits;
@@ -154,10 +264,12 @@ function expandRedirectQuotes(s) {
   return String(s).replace(/>\s*(?:'([^']*)'|"([^"]*)")/g, (all, a, b) => '>' + (a !== undefined ? a : b));
 }
 
-export function inspectCommand(cmd) {
+export function inspectCommand(cmd, opts = {}) {
   const problems = [];
-  const raw = String(cmd == null ? '' : cmd);
-  const s = unquote(expandRedirectQuotes(raw));
+  const raw = stripHeredocs(String(cmd == null ? '' : cmd));
+  const ctx = { vars: collectVars(raw), roots: opts.roots || [] };
+  const targetAllowed = (t) => targetAllowedIn(t, ctx);
+  const s = unquote(raw);
   let m;
 
   for (const t of redirectTargets(s)) {
@@ -210,10 +322,12 @@ export function inspectCommand(cmd) {
   return { ok: problems.length === 0, problems };
 }
 
-export function guardSteps(steps) {
+export function guardSteps(steps, allowWrite, env = process.env) {
+  const aw = resolveAllowWrite(allowWrite, env);
+  if (aw.error) return 'refused: ' + aw.error;
   const bad = [];
   (steps || []).forEach((st, i) => {
-    const r = inspectCommand(st && st.command_line);
+    const r = inspectCommand(st && st.command_line, { roots: aw.roots });
     if (!r.ok) bad.push('  step ' + (i + 1) + ': ' + r.problems.join('; '));
   });
   if (!bad.length) return null;
@@ -222,7 +336,8 @@ export function guardSteps(steps) {
     bad.join('\n'),
     'Use the builtin write or edit tool for file content: it takes the content as a',
     'parameter so there is no shell quoting to get wrong, it shows a diff, and it is',
-    'covered by edit permissions. If you only need scratch output, redirect into /tmp',
-    'or /dev/null instead.',
+    'covered by edit permissions. If you only need scratch output, redirect into /tmp,',
+    '~/.claude/jobs/<id>/tmp (literal path) or /dev/null instead, or name the directory in allowWrite (it must lie inside the',
+    "server's OMEGA_WRITE_ROOTS: " + (String(env.OMEGA_WRITE_ROOTS || '') || 'none configured') + ').',
   ].join('\n');
 }

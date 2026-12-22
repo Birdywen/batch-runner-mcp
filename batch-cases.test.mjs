@@ -34,13 +34,33 @@ const ok = (name) => { cases++; console.log(`  ok ${name}`); };
   assert.equal(r.isError, true); assert.match(r.text, /show must be/); assert.doesNotMatch(r.text, /STRICT_X/);
   ok('invalid show is refused');
 }
-{ // long output: show caps at the last 40 lines and keeps the tail marker
-  const r = await run({ steps: [{ label: 'long', command_line: 'seq 1 500; echo END_MARK', show: true, expect: { contains: ['END_MARK'] } }] });
+{ // long output (>4000 chars, has an artifact ref): show caps at the last 40 lines and keeps the tail marker
+  const r = await run({ steps: [{ label: 'long', command_line: 'seq 1 2000; echo END_MARK', show: true, expect: { contains: ['END_MARK'] } }] });
   assert.match(r.text, /END_MARK/);
   assert.match(r.text, /^\.\.\.$/m);
+  assert.match(r.text, /artifact:\/\//);
   assert.doesNotMatch(r.text, /^100$/m);
-  assert.ok(r.text.split('\n').length < 60);
-  ok('show caps output at ~40 lines');
+  assert.ok(r.text.split('\n').length < 70);
+  ok('show caps long output at ~40 lines');
+}
+{ // 2026-12-03: output <=4000 chars has no artifact ref, so show:true keeps it whole (head was lost for good)
+  const r = await run({ steps: [{ label: 'mid', command_line: 'echo HEAD_MARK; seq 1 300; echo END_MARK', show: true, expect: { contains: ['END_MARK'] } }] });
+  assert.match(r.text, /HEAD_MARK/); assert.match(r.text, /END_MARK/);
+  assert.doesNotMatch(r.text, /^\.\.\.$/m);
+  ok('show keeps short multi-line output whole');
+}
+{ // 2026-12-04: show:"all" is whole up to 16000 chars (it used to be cut at 4000 like the rest)
+  const r = await run({ steps: [{ label: 'all', command_line: 'echo HEAD_MARK; seq 1 1500; echo END_MARK', show: 'all', expect: { contains: ['END_MARK'] } }] });
+  assert.match(r.text, /HEAD_MARK/); assert.match(r.text, /^750$/m); assert.match(r.text, /END_MARK/);
+  assert.doesNotMatch(r.text, /OUTPUT CUT|omitted\]/);
+  ok('show all keeps 7 KB whole');
+}
+{ // a cut show says so loudly in the step header, with how much is missing
+  const r = await run({ steps: [{ label: 'cut', command_line: 'seq 1 2000', show: true }] });
+  assert.match(r.text, /--- 1 cut \[OUTPUT CUT: ~\d+ of \d+ chars not shown; read artifact:\/\//);
+  const r2 = await run({ steps: [{ label: 'huge', command_line: 'seq 1 9000', show: 'all' }] });
+  assert.match(r2.text, /OUTPUT CUT/);
+  ok('cut header is loud, all beyond 16000 still cut');
 }
 { // very long single line is clipped
   const r = await run({ steps: [{ label: 'wide', command_line: 'python3 -c "print(\'x\'*2000)"', show: true }] });

@@ -197,6 +197,9 @@ const jobs = new Map();
 const activeKills = new Map(); // jobId -> kill() for the running step
 const JOB_DIR = process.env.OMEGA_JOB_DIR || '/tmp/omega-jobs';
 const STEP_INLINE = 4000;
+// show:"all" keeps output up to this size whole in the verdict (it used to get the same 4000-char head+tail
+// cut as everything else, so "all" silently was not all)
+const SHOW_ALL_MAX = 16000;
 // The wait cap protects hosts with a short MCP tool timeout (~60s). Hosts with a
 // long one (Claude Code's is hours) can raise both via env so one call covers a
 // long job instead of many polls.
@@ -236,14 +239,18 @@ function failTail(text) {
 }
 
 // Success view for show:true steps: last 40 lines of output, long lines clipped.
-function showTail(text) {
+function showTail(text, hasRef = false) {
   const body = String(text || '')
     .replace(/^\[truncated\][\s\S]*?\n\n/, '')
     .replace(/^exit=\S+ signal=\S+ timedOut=\S+ chars=\d+\n?/m, '')
     .trimEnd();
   if (!body) return [];
   const ls = body.split('\n');
-  return (ls.length > 40 ? ['...', ...ls.slice(-40)] : ls).map((l) => (l.length > 300 ? `${l.slice(0, 300)}...` : l));
+  // Output up to STEP_INLINE chars has no artifact ref, so cutting it to the last
+  // 40 lines lost its head for good (callers re-ran or dug through job files).
+  // Show it whole; only longer output (which has a ref) is cut to the tail.
+  const cut = ls.length > 40 && (hasRef || body.length > STEP_INLINE);
+  return (cut ? ['...', ...ls.slice(-40)] : ls).map((l) => (l.length > 300 ? `${l.slice(0, 300)}...` : l));
 }
 
 // show:true = tail (where the result usually is), show:"head" = the summary /
@@ -256,7 +263,7 @@ function showMode(step) {
   if (step.show === false || step.show === undefined) return null;
   return 'invalid';
 }
-function showPart(text, mode) {
+function showPart(text, mode, hasRef = false) {
   if (mode === true) mode = 'tail';
   if (mode === 'all') return String(text || '').trimEnd().split('\n').map((l) => (l.length > 300 ? `${l.slice(0, 300)}...` : l));
   if (mode === 'head') {
@@ -265,7 +272,7 @@ function showPart(text, mode) {
     const ls = body.split('\n');
     return (ls.length > 40 ? [...ls.slice(0, 40), '...'] : ls).map((l) => (l.length > 300 ? `${l.slice(0, 300)}...` : l));
   }
-  return showTail(text);
+  return showTail(text, hasRef);
 }
 
 function persistJob(job) {
@@ -441,7 +448,7 @@ function validateSteps(steps) {
 export function omegaBatch(args, runProcess) {
   // MCP calls are permission-checked under their own name, so a shell/edit deny
   // on the caller does not reach a batch step. Refuse content writes here.
-  const objection = guardSteps(args && args.steps);
+  const objection = guardSteps(args && args.steps, args && args.allowWrite);
   if (objection) return { isError: true, text: objection };
 
   const steps = args.steps;
@@ -547,6 +554,7 @@ export function omegaBatch(args, runProcess) {
           note,
           show: mode === 'tail' ? true : mode,
           text: r.text.slice(0, STEP_INLINE),
+          ...(mode === 'all' && r.full && r.full.length <= SHOW_ALL_MAX ? { allText: r.full } : {}),
           artifact: r.artifactRef || null,
           fullChars: r.full ? r.full.length : null,
           fullRef: r.full && r.full.length > STEP_INLINE ? r.artifactRef || null : null,
@@ -630,10 +638,18 @@ export function omegaBatchStatus(args) {
     const shown = job.results.filter((r) => r.show && r.ok);
     // Full-output refs go right under the head line: hosts that truncate a long
     // result keep its start, so a ref at the end would be the first thing lost.
-    const refLines = job.results.filter((r) => r.fullRef).map((r) => `  full step ${r.i}: ${r.fullRef} (${r.fullChars} chars)`);
+    const whole = (r) => r.show === 'all' && typeof r.allText === 'string';
+    const refLines = job.results.filter((r) => r.fullRef && !(r.show && r.ok && whole(r))).map((r) => `  full step ${r.i}: ${r.fullRef} (${r.fullChars} chars)`);
     if (job.state === 'success' && !args.verbose && shown.length) {
       const out = [`${head}: ${job.results.map((r) => r.label).join(' | ')}`.slice(0, 600), ...refLines];
-      for (const r of shown) out.push(`--- ${r.i} ${r.label}${r.fullRef ? ` (cut; full: ${r.fullRef})` : ''} ---`, ...showPart(r.text, r.show));
+      for (const r of shown) {
+        if (whole(r)) { out.push(`--- ${r.i} ${r.label} ---`, ...showPart(r.allText, 'all')); continue; }
+        const part = showPart(r.text, r.show, !!r.fullRef);
+        // 2026-12-04: a cut "is esbuild installed?" check went unread under a quiet "(cut; full: ...)" and the
+        // next batch failed on it. Say how much is missing, in the header, where it cannot be skimmed past.
+        const missing = r.fullRef ? Math.max(0, (r.fullChars || 0) - part.join('\n').length) : 0;
+        out.push(`--- ${r.i} ${r.label}${r.fullRef ? ` [OUTPUT CUT: ~${missing} of ${r.fullChars} chars not shown; read ${r.fullRef} before acting on it, or rerun with show:"all" (whole up to ${SHOW_ALL_MAX})]` : ''} ---`, ...part);
+      }
       return { isError: false, text: out.join('\n') };
     }
     if (job.state === 'success' && !args.verbose) {
@@ -784,8 +800,18 @@ function sourceOutline(file, lines, max, symbol) {
 }
 
 export function omegaRead(args) {
-  const list = Array.isArray(args.files) ? args.files
-    : (args.path ? [{ path: args.path }] : null);
+  // Read-tool habits: offset/limit are aliases of startLine/lineCount, top level (with path) or per file;
+  // top-level slice options apply to the single-path shorthand.
+  const alias = (o) => {
+    const r = { ...o };
+    if (r.startLine == null && r.offset != null) r.startLine = r.offset;
+    if (r.lineCount == null && r.limit != null) r.lineCount = r.limit;
+    return r;
+  };
+  const top = alias(args);
+  const { files: _f, baseDir: _b, ...topSpec } = top;
+  const list = Array.isArray(args.files) ? args.files.map((f) => (f && typeof f === 'object' ? alias(f) : f))
+    : (args.path ? [topSpec] : null);
   if (!list || !list.length) {
     return { isError: true, text: 'files must be a non-empty array of {path, startLine?, lineCount?, pattern?, maxMatches?, contextBefore?, contextAfter?} (a plain path string also works)' };
   }
@@ -1611,8 +1637,11 @@ export const EXTRA_TOOLS = [
     description: 'Run bash steps in sequence; expect asserts on output/files, so exit=0 is not success. '
       + `Waits up to waitMs (default ${BATCH_WAIT_DEFAULT}, max ${BATCH_WAIT_MAX} ms) for the verdict, else returns a job id for omega_batch_status. `
       + 'cleanup:true stops background processes left by steps. '
-      + 'Success is one line (show:true or verbose adds output); failures show exit code and tail. Output over 4000 chars goes to artifact:// (ref on line 2); expect sees it all. '
-      + 'Writes outside /tmp are refused.',
+      + 'Success is one line; failures show exit code and tail. Output over 4000 chars goes to artifact:// (ref on line 2); expect sees it all. '
+      + 'RULES: put related checks in ONE batch as several steps, not one batch per command; '
+      + 'success = a marker printed only on success + expect.contains (never echo it unconditionally or after `;`); '
+      + 'each step is a fresh shell (absolute cwd, multi-line scripts via stdin); '
+      + 'writes allowed only to /tmp, ~/.claude/jobs/<id>/tmp, /dev/null|stdout|stderr or allowWrite dirs (literal paths; $CLAUDE_JOB_DIR is unset in steps; relative targets like `> out.txt` are refused) - edit repo files with omega_edit.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1626,7 +1655,7 @@ export const EXTRA_TOOLS = [
               cwd: S,
               timeout: d(S, '"30s", "5m" or ms; default 120s'),
               stdin: d(S, 'piped to stdin; avoids shell quoting'),
-              show: d(B, 'include this step output in a success verdict (saves a verbose status call)'),
+              show: d({ oneOf: [B, { enum: ['tail', 'head', 'all'] }] }, 'output in the success verdict: true = whole if <=4000 chars, else tail + artifact ref; "head" for summaries/tables at the top; "all" = whole up to 16000 chars (use it for discovery/recon steps). A header saying OUTPUT CUT means you have not seen it: read the ref before acting'),
               retries: d(I, 'rerun a failing step up to N more times (0..3) for flaky commands'),
               env: { type: 'object', additionalProperties: S },
               expect: {
@@ -1649,6 +1678,7 @@ export const EXTRA_TOOLS = [
         verbose: d(B, 'include every step output in the verdict'),
         waitMs: d(I, `default ${BATCH_WAIT_DEFAULT}, max ${BATCH_WAIT_MAX}; 0 returns at once`),
         cleanup: d(B, 'stop background processes left by the steps when the job ends'),
+        allowWrite: d({ type: 'array', items: { type: 'string' } }, 'extra write dirs, inside OMEGA_WRITE_ROOTS'),
       },
       required: ['steps'],
     },
@@ -1670,7 +1700,9 @@ export const EXTRA_TOOLS = [
   },
   {
     name: 'omega_read',
-    description: 'Read many files in one call: line slices, regex-filtered lines with context, or a declaration outline / symbol lookup. Output capped at 20000 chars.',
+    description: 'Read many files in one call: line slices, regex-filtered lines with context, or a declaration outline / symbol lookup. Output capped at 20000 chars. '
+      + 'RULES: two passes. Pass 1 = ONE call over every likely file (code to change + build script, a similar test, env-dependent config), each with pattern + contextAfter or outline; '
+      + 'pass 2 = ONE call for the exact ranges to edit. Never one call per file; prefer pattern excerpts over whole files.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1683,6 +1715,8 @@ export const EXTRA_TOOLS = [
               path: S,
               startLine: I,
               lineCount: d(I, 'max 500'),
+              offset: d(I, '= startLine'),
+              limit: d(I, '= lineCount'),
               pattern: d(S, 'regex; return only matching lines'),
               maxMatches: I,
               contextBefore: I,
@@ -1694,14 +1728,21 @@ export const EXTRA_TOOLS = [
             },
           },
         },
-        path: d(S, 'single file shorthand'),
+        path: d(S, 'single file shorthand; takes the per-file options (startLine/offset, lineCount/limit, pattern...) at top level too'),
+        startLine: I,
+        lineCount: I,
+        offset: d(I, '= startLine'),
+        limit: d(I, '= lineCount'),
+        pattern: S,
         baseDir: d(S, 'for relative paths (server cwd is not your cwd)'),
       },
     },
   },
   {
     name: 'omega_grep',
-    description: 'Search code, return path:line matches (rg, grep -E fallback). Capped output.',
+    description: 'Search code, return path:line matches (rg, grep -E fallback). Capped output. '
+      + 'Takes dir/include (not path). Files known: use omega_read with pattern instead (locate + excerpt in one call). '
+      + 'Several unknown locations: run the rg searches together in one omega_batch step, not one grep call each.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1725,7 +1766,8 @@ export const EXTRA_TOOLS = [
     name: 'omega_edit',
     description: 'Exact-string edits across files, all-or-nothing: every edit and assertion is verified in memory before any file is written. '
       + 'oldString must match once unless replaceAll. Returns a short summary and an undo id; diffs only with dryRun or diff:true. '
-      + 'undo:"<id>" rolls a previous edit back.',
+      + 'undo:"<id>" rolls a previous edit back. '
+      + 'RULES: all edits of one change in ONE call (any number of files; createIfMissing + oldString:"" makes new files). On a miss, the hint names the whitespace or diverging line: fix the edit, no re-read.',
     inputSchema: {
       type: 'object',
       properties: {
