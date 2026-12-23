@@ -54,7 +54,10 @@ batch job-xxxx: failed 1/2 (0.4s)
 ```
 
 - `expect` is checked against the **full** output. Output over 4000 chars goes to an `artifact://` ref.
-- Still running after `waitMs`: the reply has the job id; `omega_batch_status {id, waitMs}` picks it up. `cancel: true` kills the running step's process group.
+- Waiting for a condition: `"until": {"every": "30s", "timeout": "10m", "failExit": [2], "failRegex": "fatal"}` reruns the step's own `command_line` until it passes (exit 0 plus `expect`). `failExit` / `failRegex` stop at once, and so does a check that cannot run (exit 126/127). Defaults: every 10s, timeout 10m (max 6h). The verdict says how many polls it took.
+- Progress: when the host sends a `progressToken`, each finished step and each poll is reported with `notifications/progress`. Claude Code moves a call to the background after 120s, so for that client a batch still running at 110s answers early with the steps that already finished (only if there are any); `OMEGA_PARTIAL_MS` changes the moment for any host, `0` turns it off.
+- `show` output is included for failed, partial and still-running batches too, not only on success.
+- Still running after `waitMs`: the reply has the job id; `omega_batch_status {id, waitMs}` picks it up. `cancel: true` kills the running step's process group. A cancelled batch is reported as `[cancelled]`, not as a failure (and not as a pass: `forge-wait` still exits 1).
 - Long jobs: submit with `waitMs: 0`, then run `node bin/forge-wait.mjs <jobId>` as a host background command; it exits with the verdict (0 = pass), waking the agent without polling. Raise the wait cap for hosts with long tool timeouts via `OMEGA_MAX_WAIT_MS` / `OMEGA_DEFAULT_WAIT_MS`; the tool descriptions state the configured values. Job files are written atomically, so `forge-wait` never reads half a file.
 - `cleanup: true` on the batch stops whatever the steps left running in the background (e.g. `nohup next dev &`) when the job ends; the verdict line says `[cleanup: stopped background processes of N step(s)]`. Off by default, because some steps start services on purpose.
 - `omega_edit` misses say where the text nearly matched: `matches ignoring whitespace at line 12 (indent: you have "   ", file has "  ")`, or the line where it diverges, so the edit can be fixed without re-reading the file.

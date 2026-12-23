@@ -207,6 +207,81 @@ const BATCH_WAIT_MAX = Math.max(1000, Number(process.env.OMEGA_MAX_WAIT_MS) || 5
 const BATCH_WAIT_DEFAULT = Math.min(BATCH_WAIT_MAX, Number(process.env.OMEGA_DEFAULT_WAIT_MS) || 45000);
 const FAIL_TAIL_LINES = 12;
 const HEARTBEAT_MS = 2000;
+// After partialMs the early answer is only given inside this window: later the host has already
+// moved the call to the background, and ending it then would only add a round trip.
+const PARTIAL_WINDOW_MS = 8000;
+const PROGRESS_EVERY_MS = 10000;
+const UNTIL_EVERY_MS = 10000;
+const UNTIL_TIMEOUT_MS = 600000;
+const UNTIL_TIMEOUT_MAX = 6 * 3600000;
+
+// "30s" / "5m" / "1h" / ms; a bare number under 1000 means seconds.
+export function parseDuration(v) {
+  if (v === undefined || v === null || v === '') return undefined;
+  if (typeof v === 'number') return v < 1000 && v > 0 ? v * 1000 : v;
+  const m = String(v).match(/^(\d+(?:\.\d+)?)(ms|s|m|h)?$/);
+  if (!m) return undefined;
+  const n = Number(m[1]);
+  const mult = { ms: 1, s: 1000, m: 60000, h: 3600000 }[m[2] || 'ms'];
+  return Math.round(n * mult);
+}
+
+// step.until: rerun the step's own command_line until it passes (exit 0 + expect). Replaces the
+// hand-written `for i in ...; do sleep; check; case $rc` loops, which hid their polls until the end.
+const UNTIL_KEYS = ['every', 'timeout', 'failExit', 'failRegex'];
+function untilProblem(step) {
+  const u = step.until;
+  if (u === undefined) return null;
+  if (!u || typeof u !== 'object' || Array.isArray(u)) return 'until must be an object like {"every":"30s","timeout":"10m"}';
+  const extra = Object.keys(u).filter((k) => !UNTIL_KEYS.includes(k));
+  if (extra.length) return `until has unknown key(s) ${extra.join(', ')}; allowed: ${UNTIL_KEYS.join(', ')} (the check itself is the step's command_line + expect)`;
+  if (step.retries) return 'until and retries cannot be combined';
+  const every = u.every === undefined ? UNTIL_EVERY_MS : parseDuration(u.every);
+  const timeout = u.timeout === undefined ? UNTIL_TIMEOUT_MS : parseDuration(u.timeout);
+  if (!(every >= 200)) return `until.every must be a duration of at least 200ms (got ${JSON.stringify(u.every)})`;
+  if (!(timeout > 0 && timeout <= UNTIL_TIMEOUT_MAX)) return `until.timeout must be a duration up to 6h (got ${JSON.stringify(u.timeout)})`;
+  if (every >= timeout) return `until.every (${every / 1000}s) must be shorter than until.timeout (${timeout / 1000}s); a bare number under 1000 means seconds`;
+  const codes = u.failExit === undefined ? [] : [].concat(u.failExit);
+  if (!codes.every((c) => Number.isInteger(c) && c !== 0)) return 'until.failExit must be non-zero exit code(s)';
+  if (u.failRegex !== undefined) {
+    try { new RegExp(u.failRegex, 'm'); } catch (err) { return `until.failRegex invalid: ${err.message}`; }
+  }
+  return null;
+}
+function untilConfig(step) {
+  if (!step.until) return null;
+  const u = step.until;
+  return {
+    every: parseDuration(u.every) ?? UNTIL_EVERY_MS,
+    timeout: parseDuration(u.timeout) ?? UNTIL_TIMEOUT_MS,
+    failExit: u.failExit === undefined ? [] : [].concat(u.failExit),
+    failRegex: u.failRegex ? new RegExp(u.failRegex, 'm') : null,
+  };
+}
+// Why polling must stop now, or null to keep going.
+function untilStop(u, r, full) {
+  if (u.failExit.includes(r.exitCode)) return `stop condition: exit=${r.exitCode}`;
+  const hit = u.failRegex && String(full).match(u.failRegex);
+  if (hit) return `stop condition: failRegex matched "${hit[0].slice(0, 80)}"`;
+  // A command that cannot start will not start on the next poll either.
+  if (r.exitCode === 126 || r.exitCode === 127) return `the check itself cannot run (exit=${r.exitCode})`;
+  if (r.exitCode === null && !r.signal && !r.timedOut) return 'the check itself cannot run';
+  return null;
+}
+const lastLine = (text) => (String(text || '').trimEnd().split('\n').pop() || '').slice(0, 160);
+
+// One line for progress notifications: what is done, what is running.
+function progressLine(job) {
+  const c = job.current;
+  const last = job.results[job.results.length - 1];
+  const bits = [`${job.done}/${job.total} done`];
+  if (last) bits.push(`${last.ok ? 'ok' : 'FAIL'}: ${last.label}`);
+  if (c) {
+    const secs = Math.round((Date.now() - Date.parse(c.startedAt)) / 1000);
+    bits.push(`running ${c.i}. ${c.label} ${secs}s${c.poll ? ` (poll ${c.poll}${c.last ? `: ${c.last}` : ''})` : ''}`);
+  }
+  return bits.join(' | ').slice(0, 400);
+}
 
 // Failure view: the end of the output is where errors are, so show the tail.
 function failTail(text) {
@@ -428,6 +503,8 @@ function validateSteps(steps) {
     if (!st || typeof st !== 'object') { problems.push(`${at}: must be an object`); return; }
     if (typeof st.command_line !== 'string' || !st.command_line.trim()) problems.push(`${at}: command_line is required`);
     if (showMode(st) === 'invalid') problems.push(`${at}: show must be true, false, "tail", "head" or "all" (got ${JSON.stringify(st.show)})`);
+    const up = untilProblem(st);
+    if (up) problems.push(`${at}: ${up}`);
     const e = st.expect;
     if (!e) return;
     const rx = (label, src) => { try { new RegExp(src, 'm'); } catch (err) { problems.push(`${at}: ${label} invalid: ${err.message}`); } };
@@ -445,7 +522,7 @@ function validateSteps(steps) {
   return problems.length ? `refused: invalid batch, nothing was run.\n  ${problems.slice(0, 8).join('\n  ')}` : null;
 }
 
-export function omegaBatch(args, runProcess) {
+export function omegaBatch(args, runProcess, hooks) {
   // MCP calls are permission-checked under their own name, so a shell/edit deny
   // on the caller does not reach a batch step. Refuse content writes here.
   const objection = guardSteps(args && args.steps, args && args.allowWrite);
@@ -518,12 +595,18 @@ export function omegaBatch(args, runProcess) {
       try {
         // Optional retries (0..3) for flaky steps; never retried after a cancel or a bad config.
         const maxTry = 1 + Math.min(3, Math.max(0, Number.isInteger(step.retries) ? step.retries : 0));
-        let r, ok, note, failureType, attempts = 0;
+        const until = untilConfig(step);
+        const deadline = until ? stepStarted + until.timeout : 0;
+        let r, ok, note, failureType, attempts = 0, again;
         do {
           attempts++;
+          if (until) job.current.poll = attempts;
           r = await runProcess({
             command_line: step.command_line,
-            timeout: step.timeout,
+            // A poll may not outlive the wait by much: cap it at the time left (at least 5 s).
+            timeout: until
+              ? Math.min(parseDuration(step.timeout) ?? 120000, Math.max(5000, deadline - Date.now()))
+              : step.timeout,
             cwd: step.cwd,
             stdin: step.stdin,
             environment: filesDir ? { ...step.env, OMEGA_FILES: filesDir } : step.env,
@@ -543,15 +626,34 @@ export function omegaBatch(args, runProcess) {
             const miss = checkExpect(step.expect, full, step.cwd);
             if (miss) { ok = false; [failureType, note] = miss; }
           }
-        } while (!ok && attempts < maxTry && !job.cancelRequested && failureType !== 'configuration');
-        if (attempts > 1) note = `${note ? `${note}; ` : ''}attempts=${attempts}`;
+          again = !ok && !job.cancelRequested && failureType !== 'configuration';
+          if (again && until) {
+            const why = untilStop(until, r, full);
+            if (why || Date.now() + until.every > deadline) {
+              again = false;
+              failureType = why ? 'until-stop' : 'until-timeout';
+              note = `${why || `not met within ${Math.round(until.timeout / 1000)}s`}${note ? `; last poll: ${note}` : ''}`;
+            } else {
+              job.current.last = `exit=${r.exitCode ?? '?'}${lastLine(full) ? ` ${lastLine(full)}` : ''}`;
+              await new Promise((wake) => {
+                const t = setTimeout(wake, until.every);
+                activeKills.set(id, () => { clearTimeout(t); wake(); });
+              });
+              activeKills.delete(id);
+              if (job.cancelRequested) { again = false; failureType = 'cancelled'; note = 'cancelled between polls'; }
+            }
+          } else if (again) again = attempts < maxTry;
+        } while (again);
+        if (until) { if (!ok) note = `${note}; polls=${attempts}`; }
+        else if (attempts > 1) note = `${note ? `${note}; ` : ''}attempts=${attempts}`;
         job.results.push({
           i: i + 1,
           label,
           ok,
-          status: ok ? 'passed' : 'failed',
+          status: ok ? 'passed' : failureType === 'cancelled' ? 'cancelled' : 'failed',
           failureType,
           note,
+          ...(until ? { polls: attempts } : {}),
           show: mode === 'tail' ? true : mode,
           text: r.text.slice(0, STEP_INLINE),
           ...(mode === 'all' && r.full && r.full.length <= SHOW_ALL_MAX ? { allText: r.full } : {}),
@@ -563,7 +665,7 @@ export function omegaBatch(args, runProcess) {
           signal: r.signal ?? null,
           timedOut: r.timedOut === true,
         });
-        job.done = i + 1;
+        if (failureType !== 'cancelled') job.done = i + 1; // a killed step is not done
         if (!ok && (job.stopOnError || job.cancelRequested)) {
           job.state = job.cancelRequested ? 'cancelled' : 'failed';
           if (i + 1 < steps.length) {
@@ -608,7 +710,7 @@ export function omegaBatch(args, runProcess) {
   // Default: wait for the verdict so one call does submit + result.
   const wait = args.waitMs === undefined ? BATCH_WAIT_DEFAULT : Math.min(BATCH_WAIT_MAX, Math.max(0, Number(args.waitMs) || 0));
   if (wait) {
-    return omegaBatchStatus({ id, waitMs: wait, format: args.format, verbose: args.verbose }).then((r) => ({ ...r, data: { jobId: id } }));
+    return omegaBatchStatus({ id, waitMs: wait, format: args.format, verbose: args.verbose }, { ...hooks, first: true }).then((r) => ({ ...r, data: { jobId: id } }));
   }
   return Promise.resolve({
     isError: false,
@@ -619,30 +721,41 @@ export function omegaBatch(args, runProcess) {
 
 const FAILED_STATES = new Set(['failed', 'partial', 'cancelled', 'interrupted']);
 
-export function omegaBatchStatus(args) {
+// hooks: onProgress(line) while waiting; partialMs = answer early with the finished steps
+// (see partialMsFor in server.mjs); first = this wait belongs to the omega_batch call itself.
+export function omegaBatchStatus(args, hooks = {}) {
   const id = args.id;
   if (args.cancel) {
     const c = omegaBatchCancel({ id });
     if (c.isError) return c;
-    return omegaBatchStatus({ id, waitMs: Math.max(Number(args.waitMs) || 0, 5000), format: args.format });
+    return omegaBatchStatus({ id, waitMs: Math.max(Number(args.waitMs) || 0, 5000), format: args.format }, { canceller: true });
   }
   // waitMs blocks so a caller gets the verdict in ONE call (capped by BATCH_WAIT_MAX).
   const waitMs = Math.min(BATCH_WAIT_MAX, Math.max(0, Number(args.waitMs) || 0));
-  const render = (job) => {
+  let sawRunning = false;
+  const view = (job) => {
     if (!job) return null;
+    // cancelled: the MCP layer reports it as a normal answer; in-process callers (omega_flow)
+    // still get isError so a cancelled batch never counts as a passed step.
+    return { ...render(job), ...(job.state === 'cancelled' ? { cancelled: true } : {}) };
+  };
+  const render = (job) => {
     const isError = FAILED_STATES.has(job.state);
     if (args.format === 'json') return { isError, text: JSON.stringify(job, null, 2) };
     const took = job.finished ? ` (${((Date.parse(job.finished) - Date.parse(job.started)) / 1000).toFixed(1)}s)` : '';
     const head = `batch ${job.id}: ${job.state} ${job.done}/${job.total}${took}${job.cleanupNote ? ` [cleanup: ${job.cleanupNote}]` : ''}`;
     // Success costs one line: the labels are enough to confirm what ran.
     const shown = job.results.filter((r) => r.show && r.ok);
+    const name = (r) => `${r.label}${r.polls ? ` (${r.polls} poll${r.polls > 1 ? 's' : ''})` : ''}`;
     // Full-output refs go right under the head line: hosts that truncate a long
     // result keep its start, so a ref at the end would be the first thing lost.
     const whole = (r) => r.show === 'all' && typeof r.allText === 'string';
     const refLines = job.results.filter((r) => r.fullRef && !(r.show && r.ok && whole(r))).map((r) => `  full step ${r.i}: ${r.fullRef} (${r.fullChars} chars)`);
-    if (job.state === 'success' && !args.verbose && shown.length) {
-      const out = [`${head}: ${job.results.map((r) => r.label).join(' | ')}`.slice(0, 600), ...refLines];
-      for (const r of shown) {
+    const showBlocks = (rs) => {
+      const out = [];
+      for (const r of rs) {
+        // Already in the early answer: do not pay for it twice.
+        if (r.shownEarly) { out.push(`--- ${r.i} ${r.label} [output was in the earlier partial answer; verbose:true repeats it] ---`); continue; }
         if (whole(r)) { out.push(`--- ${r.i} ${r.label} ---`, ...showPart(r.allText, 'all')); continue; }
         const part = showPart(r.text, r.show, !!r.fullRef);
         // 2026-12-04: a cut "is esbuild installed?" check went unread under a quiet "(cut; full: ...)" and the
@@ -650,31 +763,51 @@ export function omegaBatchStatus(args) {
         const missing = r.fullRef ? Math.max(0, (r.fullChars || 0) - part.join('\n').length) : 0;
         out.push(`--- ${r.i} ${r.label}${r.fullRef ? ` [OUTPUT CUT: ~${missing} of ${r.fullChars} chars not shown; read ${r.fullRef} before acting on it, or rerun with show:"all" (whole up to ${SHOW_ALL_MAX})]` : ''} ---`, ...part);
       }
-      return { isError: false, text: out.join('\n') };
+      return out;
+    };
+    if (job.state === 'success' && !args.verbose && shown.length) {
+      return { isError: false, text: [`${head}: ${job.results.map(name).join(' | ')}`.slice(0, 600), ...refLines, ...showBlocks(shown)].join('\n') };
     }
     if (job.state === 'success' && !args.verbose) {
-      const line = `${head}: ${job.results.map((r) => r.label).join(' | ')}`.slice(0, 600);
+      const line = `${head}: ${job.results.map(name).join(' | ')}`.slice(0, 600);
       // A one-line success must still tell you where the full output went,
       // otherwise a 900-line result is unreachable without re-running.
       return { isError: false, text: [line, ...refLines].join('\n') };
     }
-    const lines = [head];
+    const lines = [job.state === 'cancelled' ? `${head} -- stopped on request; not a pass, not a failure` : head];
     if (job.note) lines.push(`  note: ${job.note}`);
+    // Long output of a failed step keeps the failTail view: its first errors would be cut from a plain tail.
+    const showsBlock = (r) => !!r.show && (r.ok || !r.fullRef || whole(r));
+    // The call that was still waiting when someone cancelled: the cancel call carries the output.
+    const brief = job.state === 'cancelled' && sawRunning && !hooks.canceller;
     for (const r of job.results) {
-      if (r.ok) { lines.push(`  [ok] ${r.i}. ${r.label}`); continue; }
-      lines.push(`  [${r.status === 'skipped' ? '--' : 'FAIL'}] ${r.i}. ${r.label}${r.failureType ? ` (${r.failureType})` : ''}${r.note ? ` -- ${r.note}` : ''}`);
-      if (r.status === 'skipped') continue;
+      if (r.ok) { lines.push(`  [ok] ${r.i}. ${name(r)}`); continue; }
+      const stopped = r.failureType === 'cancelled' && r.status !== 'skipped';
+      const tag = r.status === 'skipped' ? '--' : stopped ? 'cancelled' : 'FAIL';
+      lines.push(`  [${tag}] ${r.i}. ${r.label}${r.failureType && !stopped ? ` (${r.failureType})` : ''}${r.note ? ` -- ${r.note}` : ''}`);
+      if (r.status === 'skipped' || (stopped && brief)) continue;
       const meta = [`exit=${r.exitCode ?? '?'}`];
       if (r.signal) meta.push(`signal=${r.signal}`);
       if (r.timedOut) meta.push('timedOut');
       if (r.artifact) meta.push(`full: ${r.artifact}`);
       lines.push(`      ${meta.join(' ')}`);
+      // A failed step that asked for its output gets it (below), not just a 12-line tail.
+      if (showsBlock(r) && !args.verbose) continue;
       for (const l of failTail(r.text)) lines.push(`      ${l}`);
     }
     if (job.state === 'running' && job.current) {
-      const secs = Math.round((Date.now() - Date.parse(job.current.startedAt)) / 1000);
-      lines.push(`  [..] ${job.current.i}. ${job.current.label} (running ${secs}s)`);
+      const c = job.current;
+      const secs = Math.round((Date.now() - Date.parse(c.startedAt)) / 1000);
+      lines.push(`  [..] ${c.i}. ${c.label} (running ${secs}s${c.poll ? `, poll ${c.poll}` : ''})${c.last ? ` last: ${c.last}` : ''}`);
       lines.push(`  wait more: omega_batch_status {"id":"${job.id}","waitMs":${BATCH_WAIT_MAX}}`);
+    }
+    // show also counts when the batch did not fully pass, or is still running.
+    if (!args.verbose && !brief) {
+      const due = job.results.filter(showsBlock);
+      const refs = refLines.filter((l) => due.some((r) => l.startsWith(`  full step ${r.i}:`)));
+      lines.splice(1, 0, ...refs);
+      lines.push(...showBlocks(job.state === 'running' ? due.filter((r) => !r.shownEarly) : due));
+      if (job.state === 'running' && jobs.get(job.id) === job) for (const r of due) r.shownEarly = true;
     }
     if (args.verbose) {
       lines.splice(1, 0, ...refLines);
@@ -686,12 +819,25 @@ export function omegaBatchStatus(args) {
   };
   if (waitMs) {
     const started = Date.now();
+    let sentKey = null;
+    let sentAt = 0;
     return new Promise((resolve) => {
       const tick = () => {
         const job = loadJob(id);
-        if (!job || job.state !== 'running' || Date.now() - started >= waitMs) {
-          resolve(render(job) || { isError: true, text: `no such batch: ${id}` });
+        const waited = Date.now() - started;
+        const early = hooks.first && hooks.partialMs > 0 && waited >= hooks.partialMs
+          && waited < hooks.partialMs + PARTIAL_WINDOW_MS && job && job.results.length > 0;
+        if (!job || job.state !== 'running' || waited >= waitMs || early) {
+          resolve(view(job) || { isError: true, text: `no such batch: ${id}` });
           return;
+        }
+        sawRunning = true;
+        if (hooks.onProgress) {
+          const key = `${job.done}/${job.current?.i}/${job.current?.poll}`;
+          if (key !== sentKey || Date.now() - sentAt >= PROGRESS_EVERY_MS) {
+            sentKey = key; sentAt = Date.now();
+            try { hooks.onProgress(progressLine(job)); } catch { /* progress must never break the wait */ }
+          }
         }
         setTimeout(tick, 300);
       };
@@ -700,7 +846,7 @@ export function omegaBatchStatus(args) {
   }
   const job = loadJob(id);
   if (!job) return { isError: true, text: `no such batch: ${id}` };
-  return render(job);
+  return view(job);
 }
 
 export function omegaBatchCancel(args) {
@@ -1657,6 +1803,7 @@ export const EXTRA_TOOLS = [
               stdin: d(S, 'piped to stdin; avoids shell quoting'),
               show: d({ oneOf: [B, { enum: ['tail', 'head', 'all'] }] }, 'output in the success verdict: true = whole if <=4000 chars, else tail + artifact ref; "head" for summaries/tables at the top; "all" = whole up to 16000 chars (use it for discovery/recon steps). A header saying OUTPUT CUT means you have not seen it: read the ref before acting'),
               retries: d(I, 'rerun a failing step up to N more times (0..3) for flaky commands'),
+              until: d({ type: 'object' }, 'poll: rerun command_line until it passes (exit 0 + expect). {every:"30s", timeout:"10m", failExit:[2], failRegex}; fail* stop at once. Use instead of sleep loops'),
               env: { type: 'object', additionalProperties: S },
               expect: {
                 type: 'object',

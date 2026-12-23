@@ -17,6 +17,6 @@ const deadline = Date.now() + (Number(process.env.FORGE_WAIT_MAX_S) || 6 * 3600)
 for (;;) {
   const r = await omegaBatchStatus({ id, waitMs: 30000, verbose });
   if (/^no such batch/.test(r.text)) { console.log(r.text); process.exit(2); }
-  if (!/^batch \S+: running /.test(r.text)) { console.log(r.text); process.exit(r.isError ? 1 : 0); }
+  if (!/^batch \S+: running /.test(r.text)) { console.log(r.text); process.exit(/^batch \S+: success /.test(r.text) ? 0 : 1); }
   if (Date.now() > deadline) { console.log(`${r.text}\nforge-wait: gave up after the time limit; job may still be running`); process.exit(1); }
 }

@@ -16,7 +16,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import {
   vfsLocalWrite, omegaBatch, omegaBatchStatus, omegaBatchCancel, omegaRead,
-  omegaGrep, omegaHealth, omegaSqlite, omegaEdit, omegaUndo, EXTRA_TOOLS,
+  omegaGrep, omegaHealth, omegaSqlite, omegaEdit, omegaUndo, parseDuration, EXTRA_TOOLS,
 } from './tools-ext.mjs';
 import { createFlowRuntime, FLOW_TOOL } from './omega-flow.mjs';
 
@@ -71,7 +71,9 @@ function runProcess(args) {
     const child = spawn('bash', ['-c', cmd], {
       cwd,
       env: withToolPath({ ...process.env, ...(args.environment || {}) }),
-      stdio: ['pipe', 'pipe', 'pipe'],
+      // No stdin given -> /dev/null, not an empty pipe: `rg pattern` with no path searches
+      // a piped stdin instead of the directory, so it silently found nothing (2026-12-22).
+      stdio: [args.stdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       detached: true,
     });
     let out = '';
@@ -86,8 +88,10 @@ function runProcess(args) {
     }
     child.stdout.on('data', (d) => { out += d.toString(); });
     child.stderr.on('data', (d) => { err += d.toString(); });
-    if (args.stdin) child.stdin.write(String(args.stdin));
-    child.stdin.end();
+    if (args.stdin) {
+      child.stdin.on('error', () => { /* the command exited without reading its input */ });
+      child.stdin.end(String(args.stdin));
+    }
 
     const timer = setTimeout(() => {
       timedOut = true;
@@ -138,16 +142,6 @@ function runProcess(args) {
       });
     });
   });
-}
-
-function parseDuration(v) {
-  if (v === undefined || v === null || v === '') return undefined;
-  if (typeof v === 'number') return v < 1000 && v > 0 ? v * 1000 : v;
-  const m = String(v).match(/^(\d+(?:\.\d+)?)(ms|s|m|h)?$/);
-  if (!m) return undefined;
-  const n = Number(m[1]);
-  const mult = { ms: 1, s: 1000, m: 60000, h: 3600000 }[m[2] || 'ms'];
-  return Math.round(n * mult);
 }
 
 const ARTIFACT_TOOL = {
@@ -220,11 +214,12 @@ const omegaFlow = createFlowRuntime(callTool, {
   maxJobs: flowMaxJobs,
 });
 
-async function callTool(name, args) {
+// hooks (only from a direct tools/call): { onProgress, partialMs }, see omegaBatchStatus.
+async function callTool(name, args, hooks) {
   args = args || {};
   switch (name) {
-    case 'omega_batch': return omegaBatch(args, runProcess);
-    case 'omega_batch_status': return omegaBatchStatus(args);
+    case 'omega_batch': return omegaBatch(args, runProcess, hooks);
+    case 'omega_batch_status': return omegaBatchStatus(args, hooks);
     case 'omega_read': return omegaRead(args);
     case 'omega_grep': return omegaGrep(args);
     case 'omega_edit': return omegaEdit(args);
@@ -247,13 +242,36 @@ function send(obj) {
   process.stdout.write(`${JSON.stringify(obj)}\n`);
 }
 
-// Pure dispatch: JSON-RPC request -> response object, or null for
-// notifications. Shared by the stdio loop below and server-http.mjs.
-async function handleRequest(req) {
+// Claude Code moves an MCP call to the background after 120 s and the model then sees nothing
+// until the call ends. Answer just before that with the steps that already finished.
+// OMEGA_PARTIAL_MS sets the moment for any host (0 = never); by default only Claude Code gets it.
+function partialMsFor(conn) {
+  const raw = process.env.OMEGA_PARTIAL_MS;
+  if (raw !== undefined && raw !== '' && Number(raw) >= 0) return Number(raw);
+  return conn.client === 'claude-code' ? 110000 : 0;
+}
+
+function hooksFor(params, conn) {
+  const token = params?._meta?.progressToken;
+  let n = 0;
+  return {
+    partialMs: partialMsFor(conn),
+    onProgress: conn.notify && token !== undefined
+      ? (message) => conn.notify({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: token, progress: ++n, message } })
+      : undefined,
+  };
+}
+
+// Dispatch: JSON-RPC request -> response object, or null for notifications.
+// Shared by the stdio loop below and server-http.mjs. conn is per connection:
+// { notify(obj), client }; the stateless HTTP front passes none.
+async function handleRequest(req, conn = {}) {
   const { id, method, params } = req;
   log(`-> ${method}`);
   try {
     if (method === 'initialize') {
+      conn.client = params?.clientInfo?.name || null;
+      log(`client ${conn.client} ${params?.clientInfo?.version || ''}`);
       return {
         jsonrpc: '2.0',
         id,
@@ -269,11 +287,12 @@ async function handleRequest(req) {
     } else if (method === 'tools/list') {
       return { jsonrpc: '2.0', id, result: { tools: ALL_TOOLS } };
     } else if (method === 'tools/call') {
-      const r = await callTool(params?.name, params?.arguments);
+      const r = await callTool(params?.name, params?.arguments, hooksFor(params, conn));
       return {
         jsonrpc: '2.0',
         id,
-        result: { content: [{ type: 'text', text: r.text }], isError: r.isError },
+        // A batch the caller cancelled is not a tool failure; the text says it is not a pass.
+        result: { content: [{ type: 'text', text: r.text }], isError: r.cancelled ? false : r.isError },
       };
     } else if (method === 'ping') {
       return { jsonrpc: '2.0', id, result: {} };
@@ -294,6 +313,7 @@ export { handleRequest, ALL_TOOLS, callTool, runProcess };
 
 const __omegaIsMain = (() => { try { return __omegaRealpath(process.argv[1]) === __omegaRealpath(fileURLToPath(import.meta.url)); } catch { return false; } })();
 if (__omegaIsMain) {
+  const conn = { notify: send, client: null };
   const rl = createInterface({ input: process.stdin });
   rl.on('line', async (line) => {
     const raw = line.trim();
@@ -305,7 +325,7 @@ if (__omegaIsMain) {
       log(`parse error: ${e.message}`);
       return;
     }
-    const res = await handleRequest(req);
+    const res = await handleRequest(req, conn);
     if (res) send(res);
   });
 
