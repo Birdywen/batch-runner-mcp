@@ -16,7 +16,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import {
   vfsLocalWrite, omegaBatch, omegaBatchStatus, omegaBatchCancel, omegaRead,
-  omegaGrep, omegaHealth, omegaSqlite, omegaEdit, omegaUndo, parseDuration, EXTRA_TOOLS,
+  omegaGrep, omegaHealth, omegaSqlite, omegaEdit, omegaUndo, parseDuration, EXTRA_TOOLS, clipLine, makeRe,
 } from './tools-ext.mjs';
 import { createFlowRuntime, FLOW_TOOL } from './omega-flow.mjs';
 
@@ -68,9 +68,11 @@ function runProcess(args) {
   const limit = args.inlineLimit || INLINE_LIMIT;
 
   return new Promise((resolve) => {
-    const child = spawn('bash', ['-c', cmd], {
+    // The command travels in the environment, not in argv: with `bash -c <cmd>` a step running
+    // `pgrep -f NAME` found itself, and `pkill -f NAME` killed its own batch.
+    const child = spawn('bash', ['-c', 'export -n __FORGE_CMD; eval "$__FORGE_CMD"'], {
       cwd,
-      env: withToolPath({ ...process.env, ...(args.environment || {}) }),
+      env: { ...withToolPath({ ...process.env, ...(args.environment || {}) }), __FORGE_CMD: cmd },
       // No stdin given -> /dev/null, not an empty pipe: `rg pattern` with no path searches
       // a piped stdin instead of the directory, so it silently found nothing (2026-12-22).
       stdio: [args.stdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
@@ -86,8 +88,10 @@ function runProcess(args) {
     if (args.onSpawn && child.pid) {
       args.onSpawn(() => { killGroup('SIGTERM'); setTimeout(() => killGroup('SIGKILL'), 2000).unref(); });
     }
-    child.stdout.on('data', (d) => { out += d.toString(); });
-    child.stderr.on('data', (d) => { err += d.toString(); });
+    // setEncoding keeps a multi-byte character that straddles two chunks whole.
+    child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { err += d; });
     if (args.stdin) {
       child.stdin.on('error', () => { /* the command exited without reading its input */ });
       child.stdin.end(String(args.stdin));
@@ -144,6 +148,20 @@ function runProcess(args) {
   });
 }
 
+// Claude Code cuts the middle out of an ERROR result over 10000 chars, but not out of a normal one.
+// A failed batch whose requested output is longer goes out as a normal answer that says it is no pass.
+const HOST_ERROR_MAX = 9500;
+function toolResult(r) {
+  // A batch the caller cancelled is not a tool failure; the text says it is not a pass.
+  let isError = r.cancelled ? false : r.isError;
+  let text = r.text;
+  if (isError && r.batch && text.length > HOST_ERROR_MAX) {
+    isError = false;
+    text = `NOT A PASS (long output, so not flagged as an error)\n${text}`;
+  }
+  return { content: [{ type: 'text', text }], isError };
+}
+
 const ARTIFACT_TOOL = {
   name: 'artifact',
   description: 'Read stored long output (artifact://). regex: matching lines with context. startLine/lineCount: a slice. Neither: the last 80 lines.',
@@ -164,9 +182,22 @@ const ARTIFACT_TOOL = {
 function artifactTool(args) {
   const lines = readFileSync(resolveRef(args.ref), 'utf8').replace(/\n$/, '').split('\n');
   const n = lines.length;
-  const num = (i) => `${i + 1}: ${lines[i].length > 300 ? `${lines[i].slice(0, 300)}...` : lines[i]}`;
+  // A few long lines (JSON, minified JS) are shown in full; only a listing that would not fit is clipped, and says so.
+  const CAP = 20000;
+  const listing = (idx, re) => {
+    const width = Math.max(300, Math.floor((CAP - 200) / Math.max(1, idx.filter((i) => i >= 0).length)) - 60);
+    return idx.map((i) => {
+      if (i < 0) return '--';
+      const l = lines[i];
+      if (l.length <= width) return `${i + 1}: ${l}`;
+      const at = re ? l.search(re) : -1; // centre a clipped line on its match
+      const from = at > width / 2 ? Math.min(at - Math.floor(width / 2), l.length - width) : 0;
+      return `${i + 1}: ${from ? `[${from} chars before] ` : ''}${clipLine(l.slice(from), width)}`;
+    }).join('\n');
+  };
+  const fit = (text) => (text.length > CAP ? `${text.slice(0, CAP)}\n[CUT: ${text.length - CAP} more chars; ask for fewer lines]` : text);
   if (args.regex) {
-    const re = new RegExp(args.regex, 'i');
+    const re = makeRe(args.regex, 'i');
     const ctx = Math.min(10, Math.max(0, args.context ?? 2));
     const max = Math.min(100, args.maxMatches || 20);
     const out = [];
@@ -176,17 +207,17 @@ function artifactTool(args) {
       if (!re.test(lines[i])) continue;
       hits++;
       const s = Math.max(shownTo + 1, i - ctx);
-      if (out.length && s > shownTo + 1) out.push('--');
-      for (let j = s; j <= Math.min(n - 1, i + ctx); j++) out.push(num(j));
+      if (out.length && s > shownTo + 1) out.push(-1);
+      for (let j = s; j <= Math.min(n - 1, i + ctx); j++) out.push(j);
       shownTo = Math.min(n - 1, i + ctx);
     }
-    return { isError: false, text: `${hits}${hits === max ? '+' : ''} match(es) in ${n} lines\n${out.join('\n')}`.slice(0, 20000) };
+    return { isError: false, text: fit(`${hits}${hits === max ? '+' : ''} match(es) in ${n} lines\n${listing(out, re)}`) };
   }
   const count = Math.min(500, args.lineCount || 80);
   const s = args.startLine !== undefined ? Math.max(0, args.startLine - 1) : Math.max(0, n - count);
   const idx = [];
-  for (let i = s; i < Math.min(n, s + count); i++) idx.push(num(i));
-  return { isError: false, text: `lines ${s + 1}..${s + idx.length} of ${n}\n${idx.join('\n')}`.slice(0, 20000) };
+  for (let i = s; i < Math.min(n, s + count); i++) idx.push(i);
+  return { isError: false, text: fit(`lines ${s + 1}..${s + idx.length} of ${n}\n${listing(idx)}`) };
 }
 
 // omega_flow costs ~900 tokens of schema; advertise it only when asked for.
@@ -291,8 +322,7 @@ async function handleRequest(req, conn = {}) {
       return {
         jsonrpc: '2.0',
         id,
-        // A batch the caller cancelled is not a tool failure; the text says it is not a pass.
-        result: { content: [{ type: 'text', text: r.text }], isError: r.cancelled ? false : r.isError },
+        result: toolResult(r),
       };
     } else if (method === 'ping') {
       return { jsonrpc: '2.0', id, result: {} };

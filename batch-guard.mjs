@@ -146,13 +146,15 @@ export function resolveAllowWrite(list, env = process.env) {
   if (!Array.isArray(list)) return { error: 'allowWrite must be an array of absolute directories' };
   const ceiling = String(env.OMEGA_WRITE_ROOTS || '').split(':').filter(Boolean)
     .map((p) => nodePath.resolve('/', realTarget(p.startsWith('~/') ? homedir() + p.slice(1) : p)));
-  if (!ceiling.length) return { error: 'allowWrite is disabled: the server has no OMEGA_WRITE_ROOTS configured' };
   const roots = [];
   for (const d of list) {
     const s = String(d || '');
     const p = s.startsWith('~/') ? homedir() + s.slice(1) : s;
     if (!p.startsWith('/')) return { error: `allowWrite entry is not absolute: ${s}` };
     const real = nodePath.resolve('/', realTarget(p));
+    // Always writable anyway (same test as targetAllowed): naming it is harmless, so do not refuse the batch.
+    if (/^\/(private\/)?tmp(\/|$)/.test(real) || JOB_TMP.test(real)) continue;
+    if (!ceiling.length) return { error: 'allowWrite is disabled: the server has no OMEGA_WRITE_ROOTS configured' };
     if (real === '/' || !ceiling.some((c) => real === c || real.startsWith(c + '/'))) {
       return { error: `allowWrite entry ${s} is outside OMEGA_WRITE_ROOTS (${ceiling.join(':')})` };
     }

@@ -200,6 +200,10 @@ const STEP_INLINE = 4000;
 // show:"all" keeps output up to this size whole in the verdict (it used to get the same 4000-char head+tail
 // cut as everything else, so "all" silently was not all)
 const SHOW_ALL_MAX = 16000;
+// Line clipping keeps context small; measured on 4231 real show:"all" steps, 300 -> 1000 costs 5.7% more
+// text and leaves 145 steps clipped instead of 631. Every clip is marked, and the header says where the rest is.
+const SHOW_LINE_MAX = 300;
+const SHOW_ALL_LINE_MAX = 1000;
 // The wait cap protects hosts with a short MCP tool timeout (~60s). Hosts with a
 // long one (Claude Code's is hours) can raise both via env so one call covers a
 // long job instead of many polls.
@@ -244,7 +248,7 @@ function untilProblem(step) {
   const codes = u.failExit === undefined ? [] : [].concat(u.failExit);
   if (!codes.every((c) => Number.isInteger(c) && c !== 0)) return 'until.failExit must be non-zero exit code(s)';
   if (u.failRegex !== undefined) {
-    try { new RegExp(u.failRegex, 'm'); } catch (err) { return `until.failRegex invalid: ${err.message}`; }
+    try { makeRe(u.failRegex, 'm'); } catch (err) { return `until.failRegex invalid: ${err.message}`; }
   }
   return null;
 }
@@ -255,7 +259,7 @@ function untilConfig(step) {
     every: parseDuration(u.every) ?? UNTIL_EVERY_MS,
     timeout: parseDuration(u.timeout) ?? UNTIL_TIMEOUT_MS,
     failExit: u.failExit === undefined ? [] : [].concat(u.failExit),
-    failRegex: u.failRegex ? new RegExp(u.failRegex, 'm') : null,
+    failRegex: u.failRegex ? makeRe(u.failRegex, 'm') : null,
   };
 }
 // Why polling must stop now, or null to keep going.
@@ -267,6 +271,13 @@ function untilStop(u, r, full) {
   if (r.exitCode === 126 || r.exitCode === 127) return `the check itself cannot run (exit=${r.exitCode})`;
   if (r.exitCode === null && !r.signal && !r.timedOut) return 'the check itself cannot run';
   return null;
+}
+// A clipped line always says how much is missing: 709 of 6915 results had lines quietly cut at 300 chars.
+export const clipLine = (l, max) => (l.length > max ? `${l.slice(0, max)}... [+${l.length - max} chars]` : l);
+// JS has no (?i)/(?s)/(?m) prefix, but rg and Python do and callers write it: turn it into flags.
+export function makeRe(src, flags = '') {
+  const m = String(src).match(/^\(\?([ims]+)\)/);
+  return m ? new RegExp(String(src).slice(m[0].length), [...new Set(flags + m[1])].join('')) : new RegExp(src, flags);
 }
 const lastLine = (text) => (String(text || '').trimEnd().split('\n').pop() || '').slice(0, 160);
 
@@ -291,7 +302,9 @@ function failTail(text) {
     .trimEnd();
   if (!body) return [];
   const ls = body.split('\n');
-  const clip = (l) => (l.length > 200 ? `${l.slice(0, 200)}...` : l);
+  // Short output is shown whole; otherwise a clipped line says so.
+  if (body.length <= 1500 && ls.length <= FAIL_TAIL_LINES) return ls;
+  const clip = (l) => clipLine(l, 300);
   // The first real error is usually at the TOP of a compiler/vitest log, while
   // the tail is boilerplate. Lead with those lines so a 12-line tail window
   // cannot hide the one line that says what broke.
@@ -325,7 +338,7 @@ function showTail(text, hasRef = false) {
   // 40 lines lost its head for good (callers re-ran or dug through job files).
   // Show it whole; only longer output (which has a ref) is cut to the tail.
   const cut = ls.length > 40 && (hasRef || body.length > STEP_INLINE);
-  return (cut ? ['...', ...ls.slice(-40)] : ls).map((l) => (l.length > 300 ? `${l.slice(0, 300)}...` : l));
+  return (cut ? ['...', ...ls.slice(-40)] : ls).map((l) => clipLine(l, SHOW_LINE_MAX));
 }
 
 // show:true = tail (where the result usually is), show:"head" = the summary /
@@ -340,12 +353,12 @@ function showMode(step) {
 }
 function showPart(text, mode, hasRef = false) {
   if (mode === true) mode = 'tail';
-  if (mode === 'all') return String(text || '').trimEnd().split('\n').map((l) => (l.length > 300 ? `${l.slice(0, 300)}...` : l));
+  if (mode === 'all') return String(text || '').trimEnd().split('\n').map((l) => clipLine(l, SHOW_ALL_LINE_MAX));
   if (mode === 'head') {
     const body = String(text || '').trimEnd();
     if (!body) return [];
     const ls = body.split('\n');
-    return (ls.length > 40 ? [...ls.slice(0, 40), '...'] : ls).map((l) => (l.length > 300 ? `${l.slice(0, 300)}...` : l));
+    return (ls.length > 40 && hasRef ? [...ls.slice(0, 40), '...'] : ls).map((l) => clipLine(l, SHOW_LINE_MAX));
   }
   return showTail(text, hasRef);
 }
@@ -423,7 +436,7 @@ function checkExpect(e, out, cwd) {
   }
   if (e.regex) {
     try {
-      if (!new RegExp(e.regex, 'm').test(out)) return ['expectation', `expect.regex failed: ${e.regex}`];
+      if (!makeRe(e.regex, 'm').test(out)) return ['expectation', `expect.regex failed: ${e.regex}`];
     } catch (err) {
       return ['configuration', `expect.regex invalid: ${err.message}`];
     }
@@ -439,7 +452,7 @@ function checkExpect(e, out, cwd) {
     let n;
     try {
       n = spec.regex
-        ? (out.match(new RegExp(spec.regex, 'gm')) || []).length
+        ? (out.match(makeRe(spec.regex, 'gm')) || []).length
         : out.split(spec.contains).length - 1;
     } catch (err) {
       return ['configuration', `expect.count regex invalid: ${err.message}`];
@@ -507,7 +520,7 @@ function validateSteps(steps) {
     if (up) problems.push(`${at}: ${up}`);
     const e = st.expect;
     if (!e) return;
-    const rx = (label, src) => { try { new RegExp(src, 'm'); } catch (err) { problems.push(`${at}: ${label} invalid: ${err.message}`); } };
+    const rx = (label, src) => { try { makeRe(src, 'm'); } catch (err) { problems.push(`${at}: ${label} invalid: ${err.message}`); } };
     if (e.regex) rx('expect.regex', e.regex);
     if (e.count) {
       const spec = typeof e.count === 'string' ? { regex: e.count, min: 1 } : e.count;
@@ -737,7 +750,7 @@ export function omegaBatchStatus(args, hooks = {}) {
     if (!job) return null;
     // cancelled: the MCP layer reports it as a normal answer; in-process callers (omega_flow)
     // still get isError so a cancelled batch never counts as a passed step.
-    return { ...render(job), ...(job.state === 'cancelled' ? { cancelled: true } : {}) };
+    return { ...render(job), batch: true, ...(job.state === 'cancelled' ? { cancelled: true } : {}) };
   };
   const render = (job) => {
     const isError = FAILED_STATES.has(job.state);
@@ -756,12 +769,16 @@ export function omegaBatchStatus(args, hooks = {}) {
       for (const r of rs) {
         // Already in the early answer: do not pay for it twice.
         if (r.shownEarly) { out.push(`--- ${r.i} ${r.label} [output was in the earlier partial answer; verbose:true repeats it] ---`); continue; }
-        if (whole(r)) { out.push(`--- ${r.i} ${r.label} ---`, ...showPart(r.allText, 'all')); continue; }
+        const clipped = (part) => {
+          const n = part.filter((l) => /\.\.\. \[\+\d+ chars\]$/.test(l)).length;
+          return n ? ` [${n} long line(s) clipped; whole: ${r.fullRef || `omega_batch_status {"id":"${job.id}","verbose":true}`}]` : '';
+        };
+        if (whole(r)) { const all = showPart(r.allText, 'all'); out.push(`--- ${r.i} ${r.label}${clipped(all)} ---`, ...all); continue; }
         const part = showPart(r.text, r.show, !!r.fullRef);
         // 2026-12-04: a cut "is esbuild installed?" check went unread under a quiet "(cut; full: ...)" and the
         // next batch failed on it. Say how much is missing, in the header, where it cannot be skimmed past.
         const missing = r.fullRef ? Math.max(0, (r.fullChars || 0) - part.join('\n').length) : 0;
-        out.push(`--- ${r.i} ${r.label}${r.fullRef ? ` [OUTPUT CUT: ~${missing} of ${r.fullChars} chars not shown; read ${r.fullRef} before acting on it, or rerun with show:"all" (whole up to ${SHOW_ALL_MAX})]` : ''} ---`, ...part);
+        out.push(`--- ${r.i} ${r.label}${r.fullRef ? ` [OUTPUT CUT: ~${missing} of ${r.fullChars} chars not shown; read ${r.fullRef} before acting on it, or rerun with show:"all" (whole up to ${SHOW_ALL_MAX})]` : clipped(part)} ---`, ...part);
       }
       return out;
     };
@@ -812,7 +829,7 @@ export function omegaBatchStatus(args, hooks = {}) {
     if (args.verbose) {
       lines.splice(1, 0, ...refLines);
       for (const r of job.results) {
-        lines.push(`--- step ${r.i} ${r.label}${r.fullRef ? ` (cut; full: ${r.fullRef})` : ''} ---`, r.text.slice(0, 3000));
+        lines.push(`--- step ${r.i} ${r.label}${r.fullRef ? ` (cut; full: ${r.fullRef})` : ''} ---`, r.text);
       }
     }
     return { isError, text: lines.join('\n') };
@@ -1002,11 +1019,11 @@ export function omegaRead(args) {
       const max = boundedInt(spec.maxSymbols, 100, 1, 300);
       const maxLineLength = boundedInt(spec.maxLineLength, 500, 1, 2000);
       const symbols = sourceOutline(p, lines, max, spec.symbol);
-      const body = symbols.map((s) => `${s.line}: ${s.kind} ${s.name} | ${s.source.slice(0, maxLineLength)}`).join('\n');
+      const body = symbols.map((s) => `${s.line}: ${s.kind} ${s.name} | ${clipLine(s.source, maxLineLength)}`).join('\n');
       chunk = `=== ${p} heuristic outline${spec.symbol ? ` symbol=${spec.symbol}` : ''}: ${symbols.length} declaration(s) of ${lines.length} lines ===\n${body || '(no declarations found)'}`;
     } else if (spec.pattern) {
       let re;
-      try { re = new RegExp(spec.pattern, 'im'); } catch (e) { out.push(`--- ${p} BAD PATTERN: ${e.message} ---`); continue; }
+      try { re = makeRe(spec.pattern, 'im'); } catch (e) { out.push(`--- ${p} BAD PATTERN: ${e.message} ---`); continue; }
       const max = boundedInt(spec.maxMatches, READ_DEFAULT_MATCHES, 1, 100);
       const before = boundedInt(spec.contextBefore, 0, 0, 20);
       const after = boundedInt(spec.contextAfter, 0, 0, 20);
@@ -1017,7 +1034,7 @@ export function omegaRead(args) {
       }
       let body;
       if (!before && !after) {
-        body = hitLines.map((i) => `${i + 1}: ${lines[i].slice(0, maxLineLength)}`).join('\n');
+        body = hitLines.map((i) => `${i + 1}: ${clipLine(lines[i], maxLineLength)}`).join('\n');
       } else {
         const ranges = [];
         for (const i of hitLines) {
@@ -1029,7 +1046,7 @@ export function omegaRead(args) {
         }
         body = ranges.map(({ start, end }) => {
           const numbered = [];
-          for (let i = start; i <= end; i++) numbered.push(`${i + 1}: ${lines[i].slice(0, maxLineLength)}`);
+          for (let i = start; i <= end; i++) numbered.push(`${i + 1}: ${clipLine(lines[i], maxLineLength)}`);
           return `--- lines ${start + 1}..${end + 1} ---\n${numbered.join('\n')}`;
         }).join('\n--\n');
       }
@@ -1041,9 +1058,10 @@ export function omegaRead(args) {
       const slice = lines.slice(start, start + count);
       chunk = `=== ${p} lines ${start + 1}..${start + slice.length} of ${lines.length} ===\n${slice.join('\n')}`;
     }
+    const over = chunk.length - remain;
     chunk = chunk.slice(0, remain);
-    out.push(chunk);
     total += chunk.length;
+    out.push(over > 0 ? `${chunk}\n[CUT: ${over} more chars of ${p}; total cap ${READ_TOTAL_CAP}, narrow the slice or read it alone]` : chunk);
     okCount++;
   }
   if (okCount === 0 && relMisses.length) {
@@ -1191,8 +1209,8 @@ export function omegaGrep(args, opts = {}) {
       settled = true;
       resolve(result);
     };
-    child.stdout.on('data', (d) => {
-      const next = d.toString();
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (next) => {
       const room = GREP_CAPTURE_CAP - out.length;
       if (room > 0) out += next.slice(0, room);
       if (next.length > room) captureTruncated = true;
@@ -1241,7 +1259,7 @@ export function omegaGrep(args, opts = {}) {
         if (isMatch) matches++;
         lines.push(line);
       }
-      const text = lines.map((l) => l.slice(0, maxLineLength)).join('\n').slice(0, GREP_TOTAL_CAP);
+      const text = lines.map((l) => clipLine(l, maxLineLength)).join('\n').slice(0, GREP_TOTAL_CAP);
       const truncated = captureTruncated || availableMatches > max || text.length >= GREP_TOTAL_CAP;
       const context = before || after ? `, context -B${before} -A${after}` : '';
       // Never let a partial walk pass for a complete one: say which paths were
@@ -1475,7 +1493,42 @@ function spanDiff(newText, spans, ctx = 3) {
   return keptH.join('\n');
 }
 
+// A miss in 1 of 32 edits used to mean sending all 32 again (~6000 tokens). The failed call is kept in
+// memory (never on disk: it is file content), so the caller sends only what was wrong. The merged call
+// runs through the same checks from scratch.
+const EDIT_RETRY_MAX = 20;
+const editRetries = new Map(); // retry id -> args
 export function omegaEdit(args) {
+  let call = args || {};
+  if (call.retry) {
+    const saved = editRetries.get(call.retry);
+    if (!saved) return { isError: true, text: `no saved edit for retry ${call.retry} (kept in memory for the last ${EDIT_RETRY_MAX} failed calls; gone after a server restart). Send the full edits.` };
+    const { retry, fix = {}, edits: extra, ...over } = call;
+    if (!fix || typeof fix !== 'object' || Array.isArray(fix)) return { isError: true, text: 'fix must be an object {"<edit number>": {changed fields} or null to drop that edit}' };
+    const unknown = Object.keys(fix).filter((k) => !/^[1-9]\d*$/.test(k) || Number(k) > saved.edits.length || (fix[k] !== null && typeof fix[k] !== 'object'));
+    if (unknown.length) return { isError: true, text: `fix: bad entry ${unknown.join(', ')}; keys are edit numbers 1..${saved.edits.length}, values {changed fields} or null` };
+    const edits = saved.edits.flatMap((e, i) => (fix[i + 1] === null ? [] : [{ ...e, ...fix[i + 1] }]));
+    call = { ...saved, ...over, edits: [...edits, ...(Array.isArray(extra) ? extra : [])] };
+  }
+  const res = applyEdits(call);
+  const list = Array.isArray(call.edits) ? call.edits : [];
+  if (res.isError && list.length > 1 && /^edit: FAILED/.test(res.text)) {
+    const id = `retry-${randomUUID().slice(0, 8)}`;
+    editRetries.set(id, call);
+    if (editRetries.size > EDIT_RETRY_MAX) editRetries.delete(editRetries.keys().next().value);
+    const n = (res.text.match(/^\[FAIL\] #(\d+)/m) || [])[1] || '1';
+    res.text = res.text.replace('\n', `\nDo not resend all ${list.length}: omega_edit {"retry":"${id}","fix":{"${n}":{"oldString":"..."}}} keeps the rest (null drops an edit)\n`);
+  } else if (!res.isError && args && args.retry && call.dryRun !== true) editRetries.delete(args.retry);
+  return res;
+}
+// Many verified-but-void edits are one line; the failures are what the caller has to read.
+function voidReport(report) {
+  const okLines = report.filter((l) => l.startsWith('[ok]'));
+  if (okLines.length <= 4) return report.map((l) => l.replace(/^\[ok\]/, '[void]'));
+  return [...report.filter((l) => !l.startsWith('[ok]')), `[void] ${okLines.length} other edit(s) matched but were not applied`];
+}
+
+function applyEdits(args) {
   if (args && args.undo) return omegaUndo({ batchId: args.undo, paths: args.paths, dryRun: args.dryRun });
   const list = Array.isArray(args.edits) ? args.edits : null;
   if (!list || !list.length) {
@@ -1592,8 +1645,8 @@ export function omegaEdit(args) {
     let mustMatch = [];
     let mustNotMatch = [];
     try {
-      mustMatch = e.mustMatch !== undefined ? need(e.mustMatch).map((x) => new RegExp(x, 'm')) : [];
-      mustNotMatch = e.mustNotMatch !== undefined ? need(e.mustNotMatch).map((x) => new RegExp(x, 'm')) : [];
+      mustMatch = e.mustMatch !== undefined ? need(e.mustMatch).map((x) => makeRe(x, 'm')) : [];
+      mustNotMatch = e.mustNotMatch !== undefined ? need(e.mustNotMatch).map((x) => makeRe(x, 'm')) : [];
     } catch (err) { fail(`invalid assertion regex: ${err.message}`); continue; }
     const missMatch = mustMatch.filter((re) => !re.test(next));
     if (missMatch.length) { fail(`mustMatch miss: ${missMatch.map(String).join(', ')}`); continue; }
@@ -1668,7 +1721,7 @@ export function omegaEdit(args) {
     // batch was discarded. Printing them as plain [ok] invited reading them as
     // "some edits landed", which is how a lost schema edit went unnoticed for
     // several turns. Say it in the same line the reader already looks at.
-    const voided = report.map((r) => r.replace(/^\[ok\]/, '[void]'));
+    const voided = voidReport(report);
     return { isError: true, text: `edit: FAILED ${applied}/${list.length}, NOTHING WRITTEN (two-phase commit) -- every [void] line below was NOT applied\n${voided.join('\n')}` };
   }
   const dry = args.dryRun === true;
@@ -1700,7 +1753,7 @@ export function omegaEdit(args) {
       }
     }
     if (stale.length) {
-      const voided = report.map((r) => r.replace(/^\[ok\]/, '[void]'));
+      const voided = voidReport(report);
       const failures = stale.map((s) => `[FAIL] ${s}`);
       return {
         isError: true,
@@ -1914,7 +1967,7 @@ export const EXTRA_TOOLS = [
     description: 'Exact-string edits across files, all-or-nothing: every edit and assertion is verified in memory before any file is written. '
       + 'oldString must match once unless replaceAll. Returns a short summary and an undo id; diffs only with dryRun or diff:true. '
       + 'undo:"<id>" rolls a previous edit back. '
-      + 'RULES: all edits of one change in ONE call (any number of files; createIfMissing + oldString:"" makes new files). On a miss, the hint names the whitespace or diverging line: fix the edit, no re-read.',
+      + 'RULES: all edits of one change in ONE call (any number of files; createIfMissing + oldString:"" makes new files). On a miss, the hint names the whitespace or diverging line: fix it with retry + fix, no re-read, no resend.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1944,6 +1997,8 @@ export const EXTRA_TOOLS = [
         preserveLineEndings: B,
         baseDir: S,
         undo: d(S, 'undo id from an earlier edit; other fields ignored'),
+        retry: d(S, 'retry id from a failed call; reuses its edits, so send only fix'),
+        fix: d({ type: 'object' }, '{"3": {oldString:"..."}, "5": null} by edit number'),
         paths: d(SA, 'with undo: restore only these'),
       },
     },
